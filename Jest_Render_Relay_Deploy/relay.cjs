@@ -64,6 +64,10 @@ function leave(client,details={}){
  }
  client.role=null;
 }
+// Temporary compatibility mode: existing clients require an echo of their own version.
+// Keep the actual host version separate; legacy clients can omit the field.
+const validGameVersion=v=>typeof v==='string'&&/^\d{1,4}\.\d{1,3}\.\d{1,3}$/.test(v);
+const versionFields=(room,message)=>({hostVersion:validGameVersion(message.gameVersion)?message.gameVersion:null,actualHostVersion:room.gameVersion,versionEnforcement:false});
 function handle(client,message){
  if(!message||typeof message!=='object'||Array.isArray(message))return client.send({type:'error',error:'Invalid message'});
  const type=message.type;
@@ -71,7 +75,7 @@ function handle(client,message){
   if(!recent(client.ip))return client.send({type:'error',error:'Too many room requests. Try again later.'});
   if(client.room)return client.send({type:'error',error:'Leave your existing room first'});
   if(rooms.size>=MAX_ROOMS)return client.send({type:'error',error:'Lobby service is full'});
-  const room={code:code(),host:client,hostTicket:crypto.randomBytes(32).toString('hex'),
+  const room={code:code(),host:client,gameVersion:validGameVersion(message.gameVersion)?message.gameVersion:null,hostTicket:crypto.randomBytes(32).toString('hex'),
    hostResumeUntil:0,hostExpiryTimer:null,guest:null,guestTicket:null,guestName:null,guestReady:false,
    guestEverJoined:false,unjoinedExpiryTimer:null,created:Date.now(),lastActivity:Date.now()};rooms.set(room.code,room);
   // Only rooms that have NEVER been joined expire after five minutes.
@@ -83,7 +87,7 @@ function handle(client,message){
   },300000);
   room.unjoinedExpiryTimer.unref?.();
   client.role='host';client.room=room;client.explicitLeave=false;
-  return client.send({type:'created',code:room.code,hostReconnectToken:room.hostTicket,expiresAt:room.created+300000});
+  return client.send({type:'created',code:room.code,...versionFields(room,message),hostReconnectToken:room.hostTicket,expiresAt:room.created+300000});
  }
  if(type==='resumeHost'){
   if(client.room)return client.send({type:'error',error:'Leave your existing room first'});
@@ -96,7 +100,7 @@ function handle(client,message){
     return client.send({type:'error',error:'Host seat unavailable or reconnect token invalid'});
   room.host=client;room.hostResumeUntil=0;clearTimeout(room.hostExpiryTimer);room.hostExpiryTimer=null;
   room.lastActivity=Date.now();client.role='host';client.room=room;client.explicitLeave=false;
-  client.send({type:'hostResumed',code:room.code,guestConnected:!!room.guest,
+  client.send({type:'hostResumed',code:room.code,...versionFields(room,message),guestConnected:!!room.guest,
     guestName:room.guestName,guestReady:room.guestReady===true});
   room.guest?.send({type:'hostResumed'});
   return;
@@ -128,7 +132,7 @@ function handle(client,message){
   const name=room.guestName||String(message.name||'Rival').slice(0,30).replace(/[<>\x00-\x1f]/g,'')||'Rival';
   room.guestName=name;
   room.guestReady=false;room.host.send({type:'guestJoined',name});
-  return client.send({type:'joined',code:room.code,name,reconnectToken:room.guestTicket});
+  return client.send({type:'joined',code:room.code,...versionFields(room,message),name,reconnectToken:room.guestTicket});
  }
  if(type==='leave'){
   client.explicitLeave=true;leave(client);return client.send({type:'left'});
@@ -166,7 +170,7 @@ function handle(client,message){
 const server=http.createServer((req,res)=>{
  const uri=new URL(req.url,'http://localhost');
  if(req.method!=='GET'){res.writeHead(405);return res.end()}
- if(uri.pathname==='/health')return(res.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store'}),res.end(JSON.stringify({ok:true,service:'jest-room-relay',relayRevision:'p1-p3-ws-fragments-v0.28.6-r3-size',releaseVersion:'0.28.6',maxFrameBytes:65536,maxMessageBytes:65536,maxHostPayloadBytes:49152})));
+ if(uri.pathname==='/health')return(res.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store'}),res.end(JSON.stringify({ok:true,service:'jest-room-relay',relayRevision:'p1-p3-ws-fragments-v0.28.6-r3-size',releaseVersion:'0.28.34',gameVersionCheck:false,versionEnforcement:false,versionCompatibility:true,maxFrameBytes:65536,maxMessageBytes:65536,maxHostPayloadBytes:49152})));
  // A match must be joined from an installed copy of Jest. The relay only
  // carries WebSocket messages; it never hosts a playable guest application.
  if(uri.pathname==='/'||uri.pathname==='/join'){
