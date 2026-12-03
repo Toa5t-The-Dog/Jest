@@ -10,11 +10,9 @@ const {acceptWebSocket}=require('./ws-lite.cjs');
 const PORT=Number(process.env.PORT||4180);
 // Render must listen on 0.0.0.0; local runs remain loopback-only by default.
 const HOST=process.env.HOST||(process.env.RENDER?'0.0.0.0':'127.0.0.1');
-const rooms=new Map(),visitors=new Map();
+const rooms=new Map(),visitors=new Map(),retiredCodes=new Map();
 const ALPHABET='ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const MAX_ROOMS=100,ROOM_IDLE_LIFETIME=6*3600*1000;
-// Host state messages can exceed the historical 5.6 KB cap. Preserve a
-// 48 KiB application-level limit and the separate 1 KiB guest-action limit.
 const MAX_HOST_PAYLOAD_BYTES=49152;
 // A brief host network outage must not destroy a live match. The host game
 // remains in its existing local process; no private state goes to the relay.
@@ -22,14 +20,15 @@ const HOST_GRACE_MS=Number.isFinite(Number(process.env.JEST_HOST_GRACE_MS))
  ? Math.max(1000,Math.min(180000,Number(process.env.JEST_HOST_GRACE_MS))) : 120000;
 function destroyRoom(room,reason='hostLeft'){
  if(rooms.get(room.code)!==room)return;
- rooms.delete(room.code);clearTimeout(room.hostExpiryTimer);room.hostExpiryTimer=null;
+ rooms.delete(room.code);for(const old of room.retiredCodes||[])retiredCodes.delete(old);clearTimeout(room.hostExpiryTimer);room.hostExpiryTimer=null;
  clearTimeout(room.unjoinedExpiryTimer);room.unjoinedExpiryTimer=null;
  if(room.host){room.host.room=null;room.host.role=null}
  if(room.guest){room.guest.send({type:reason});room.guest.room=null;room.guest.role=null}
+ for(const s of room.spectators.values()){s.send({type:reason});s.room=null;s.role=null;}room.spectators.clear();
  room.host=null;room.guest=null;room.guestTicket=null;room.hostTicket=null;
 }
 
-function code(){let s;do{s=Array.from(crypto.randomBytes(6),b=>ALPHABET[b%ALPHABET.length]).join('')}while(rooms.has(s));return s}
+function code(){let s;do{s=Array.from(crypto.randomBytes(6),b=>ALPHABET[b%ALPHABET.length]).join('')}while(rooms.has(s)||retiredCodes.has(s));return s}
 function recent(ip){let t=visitors.get(ip);const now=Date.now();if(!t||now>t.reset){t={count:0,reset:now+60000};visitors.set(ip,t)}return ++t.count<=30}
 function allowsMessage(client){
  const now=Date.now();
@@ -44,10 +43,12 @@ function leave(client,details={}){
  // No room identifiers, session tokens, user names or private match state in logs.
  console.log(JSON.stringify({event:'relay_disconnect',role:client.role==='host'?'host':'guest',reasonCode,closeCode,...(frameBytes!==null?{frameBytes}:{})}));
  const room=client.room;client.room=null;
- if(client.role==='host'){
+ if(client.role==='spectator'){room.spectators.delete(client.spectatorId);room.host?.send({type:'spectatorRoster',spectators:[...room.spectators.keys()]});}
+ else if(client.role==='host'){
   if(client.explicitLeave)destroyRoom(room);
   else if(room.host===client){
    room.host=null;room.hostResumeUntil=Date.now()+HOST_GRACE_MS;
+   for(const s of room.spectators.values())s.send({type:"spectatorHostAway"});
    // A guest with an open socket also must stop submitting decisions.
    room.guest?.send({type:'hostDisconnected',reconnectSeconds:Math.ceil(HOST_GRACE_MS/1000),reasonCode,closeCode});
    clearTimeout(room.hostExpiryTimer);
@@ -64,10 +65,11 @@ function leave(client,details={}){
  }
  client.role=null;
 }
-// Temporary compatibility mode: existing clients require an echo of their own version.
-// Keep the actual host version separate; legacy clients can omit the field.
 const validGameVersion=v=>typeof v==='string'&&/^\d{1,4}\.\d{1,3}\.\d{1,3}$/.test(v);
-const versionFields=(room,message)=>({hostVersion:validGameVersion(message.gameVersion)?message.gameVersion:null,actualHostVersion:room.gameVersion,versionEnforcement:false});
+const wrongVersion=room=>`Wrong Game Version (Host: ${room.gameVersion})`;
+// Keep the temporary live mixed-version policy. Opt in to strict checking when desired.
+const enforceVersion=process.env.JEST_ENFORCE_GAME_VERSION==='1';
+const versionFields=(room,message)=>({hostVersion:enforceVersion?room.gameVersion:(validGameVersion(message.gameVersion)?message.gameVersion:null),actualHostVersion:room.gameVersion,versionEnforcement:enforceVersion,roomCodeRefresh:true,spectatorsSupported:true});
 function handle(client,message){
  if(!message||typeof message!=='object'||Array.isArray(message))return client.send({type:'error',error:'Invalid message'});
  const type=message.type;
@@ -75,9 +77,10 @@ function handle(client,message){
   if(!recent(client.ip))return client.send({type:'error',error:'Too many room requests. Try again later.'});
   if(client.room)return client.send({type:'error',error:'Leave your existing room first'});
   if(rooms.size>=MAX_ROOMS)return client.send({type:'error',error:'Lobby service is full'});
-  const room={code:code(),host:client,gameVersion:validGameVersion(message.gameVersion)?message.gameVersion:null,hostTicket:crypto.randomBytes(32).toString('hex'),
+  if(enforceVersion&&!validGameVersion(message.gameVersion))return client.send({type:'error',error:'Update Jest to create a room with version checking.'});
+  const room={code:code(),host:client,gameVersion:validGameVersion(message.gameVersion)?message.gameVersion:null,retiredCodes:new Set(),hostTicket:crypto.randomBytes(32).toString('hex'),
    hostResumeUntil:0,hostExpiryTimer:null,guest:null,guestTicket:null,guestName:null,guestReady:false,
-   guestEverJoined:false,unjoinedExpiryTimer:null,created:Date.now(),lastActivity:Date.now()};rooms.set(room.code,room);
+   spectators:new Map(),allowSpectators:true,spectatorSupport:false,guestEverJoined:false,unjoinedExpiryTimer:null,created:Date.now(),lastActivity:Date.now()};rooms.set(room.code,room);
   // Only rooms that have NEVER been joined expire after five minutes.
   // An actual setTimeout avoids a possible 60-second cleanup lag.
   room.unjoinedExpiryTimer=setTimeout(()=>{
@@ -92,24 +95,35 @@ function handle(client,message){
  if(type==='resumeHost'){
   if(client.room)return client.send({type:'error',error:'Leave your existing room first'});
   if(!recent(client.ip))return client.send({type:'error',error:'Too many room requests. Try again later.'});
-  const room=rooms.get(String(message.code||'').trim().toUpperCase());
+  const requestedCode=String(message.code||'').trim().toUpperCase();
+  const room=rooms.get(requestedCode)||retiredCodes.get(requestedCode);
   const provided=typeof message.hostReconnectToken==='string'?message.hostReconnectToken:'';
   if(!room||room.host||Date.now()>room.hostResumeUntil||
      !/^[a-f0-9]{64}$/.test(provided)||
      !crypto.timingSafeEqual(Buffer.from(room.hostTicket,'hex'),Buffer.from(provided,'hex')))
     return client.send({type:'error',error:'Host seat unavailable or reconnect token invalid'});
+  if(enforceVersion&&message.gameVersion!==room.gameVersion)return client.send({type:'error',error:wrongVersion(room)});
   room.host=client;room.hostResumeUntil=0;clearTimeout(room.hostExpiryTimer);room.hostExpiryTimer=null;
   room.lastActivity=Date.now();client.role='host';client.room=room;client.explicitLeave=false;
   client.send({type:'hostResumed',code:room.code,...versionFields(room,message),guestConnected:!!room.guest,
-    guestName:room.guestName,guestReady:room.guestReady===true});
-  room.guest?.send({type:'hostResumed'});
+    guestName:room.guestName,guestReady:room.guestReady===true,spectators:[...room.spectators.keys()],allowSpectators:room.allowSpectators,spectatorSupport:room.spectatorSupport});
+  room.guest?.send({type:'hostResumed'});for(const s of room.spectators.values())s.send({type:"spectatorHostResumed"});
   return;
+ }
+ if(type==='spectate'){
+  const room=rooms.get(String(message.code||'').trim().toUpperCase());
+  if(client.room||!recent(client.ip)||!room?.host||!room.allowSpectators||room.spectators.size>=2)return client.send({type:'error',error:'Spectator seat unavailable'});
+  if(enforceVersion&&message.gameVersion!==room.gameVersion)return client.send({type:'error',error:wrongVersion(room)});
+  client.role='spectator';client.room=room;client.spectatorId=crypto.randomBytes(8).toString('hex');room.spectators.set(client.spectatorId,client);
+  client.send({type:'spectatorJoined',code:room.code,id:client.spectatorId,support:room.spectatorSupport});
+  room.host.send({type:'spectatorRoster',spectators:[...room.spectators.keys()]});return;
  }
  if(type==='join'){
   if(client.room)return client.send({type:'error',error:'Already in a room'});
   if(!recent(client.ip))return client.send({type:'error',error:'Too many attempts. Try again later.'});
   const room=rooms.get(String(message.code||'').trim().toUpperCase());
   if(!room)return client.send({type:'error',error:'Room not found'});
+  if(enforceVersion&&message.gameVersion!==room.gameVersion)return client.send({type:'error',error:wrongVersion(room)});
   if(!room.host)return client.send({type:'error',error:'Host temporarily disconnected; try again shortly'});
   const provided=typeof message.reconnectToken==='string'?message.reconnectToken:'';
   if(room.guestTicket){
@@ -131,13 +145,44 @@ function handle(client,message){
   room.guestEverJoined=true;clearTimeout(room.unjoinedExpiryTimer);room.unjoinedExpiryTimer=null;
   const name=room.guestName||String(message.name||'Rival').slice(0,30).replace(/[<>\x00-\x1f]/g,'')||'Rival';
   room.guestName=name;
-  room.guestReady=false;room.host.send({type:'guestJoined',name});
+  room.guestReady=false;room.host.send({type:'guestJoined',name,guestVersion:validGameVersion(message.gameVersion)?message.gameVersion:null});
   return client.send({type:'joined',code:room.code,...versionFields(room,message),name,reconnectToken:room.guestTicket});
+ }
+ if(type==='refreshRoomCode'){
+  const reject=error=>client.send({type:'roomCodeRefreshRejected',error});
+  const room=client.room;
+  if(client.role!=='host'||!room||room.host!==client)return reject('Only the host can refresh the room code.');
+  if(room.guestEverJoined||room.guest||room.guestTicket)return reject('Room code can only be refreshed before your Rival first joins.');
+  if(Date.now()>=room.created+300000)return reject('Room has expired.');
+  if(!recent(client.ip))return reject('Too many room requests. Try again later.');
+  // Keep the same room object, creation time, expiry timer and reconnect token.
+  const old=room.code,next=code();rooms.delete(old);room.retiredCodes.add(old);retiredCodes.set(old,room);
+  room.code=next;rooms.set(next,room);
+  return client.send({type:'roomCodeRefreshed',code:next,expiresAt:room.created+300000});
  }
  if(type==='leave'){
   client.explicitLeave=true;leave(client);return client.send({type:'left'});
  }
  if(!client.room)return client.send({type:'error',error:'Join a room first'});
+ const room=client.room;
+ if(client.role==='spectator'){
+  if(type==='spectatorPing'&&room.spectatorSupport&&room.host&&[0,1].includes(message.seat)&&Number.isFinite(message.x)&&Number.isFinite(message.y)&&message.x>=0&&message.x<=1&&message.y>=0&&message.y<=1&&Date.now()-(client.lastPing||0)>=2000){client.lastPing=Date.now();const dest=message.seat===0?room.host:room.guest;dest?.send({type:'spectatorPing',x:message.x,y:message.y,id:crypto.randomBytes(8).toString('hex')});return;}
+  return client.send({type:'error',error:'Spectators are read-only; ping disabled or cooling down'});
+ }
+ if(client.role==='host'&&type==='spectatorRules'){
+  room.allowSpectators=message.allow===true;room.spectatorSupport=message.support===true;
+  if(!room.allowSpectators){for(const s of room.spectators.values()){s.send({type:'spectatorRemoved'});s.room=null;s.role=null;}room.spectators.clear();}
+  for(const s of room.spectators.values())s.send({type:'spectatorRules',support:room.spectatorSupport});
+  return client.send({type:'spectatorRoster',spectators:[...room.spectators.keys()]});
+ }
+ if(client.role==='host'&&type==='removeSpectator'){
+  const s=room.spectators.get(message.id);if(s){s.send({type:'spectatorRemoved'});s.room=null;s.role=null;room.spectators.delete(message.id);}
+  return client.send({type:'spectatorRoster',spectators:[...room.spectators.keys()]});
+ }
+ if(client.role==='host'&&type==='spectatorState'){
+  if(!allowsMessage(client)||typeof message.data!=='string'||message.data.length>45000||![0,1].includes(message.seat))return;
+  for(const s of room.spectators.values())s.send({type:'spectatorState',seat:message.seat,data:message.data});return;
+ }
  client.room.lastActivity=Date.now();
  if(['toGuest','toHost'].includes(type)&&!allowsMessage(client))return client.send({type:'error',error:'Too many match messages'});
  if(client.role==='guest'&&type==='ready'){
@@ -170,7 +215,7 @@ function handle(client,message){
 const server=http.createServer((req,res)=>{
  const uri=new URL(req.url,'http://localhost');
  if(req.method!=='GET'){res.writeHead(405);return res.end()}
- if(uri.pathname==='/health')return(res.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store'}),res.end(JSON.stringify({ok:true,service:'jest-room-relay',relayRevision:'p1-p3-ws-fragments-v0.28.6-r3-size',releaseVersion:'0.28.34',gameVersionCheck:false,versionEnforcement:false,versionCompatibility:true,maxFrameBytes:65536,maxMessageBytes:65536,maxHostPayloadBytes:49152})));
+ if(uri.pathname==='/health')return(res.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store'}),res.end(JSON.stringify({ok:true,service:'jest-room-relay',relayRevision:'p1-p3-ws-fragments-v0.28.6-r3-size',releaseVersion:'0.29.05',gameVersionCheck:enforceVersion,versionEnforcement:enforceVersion,versionCompatibility:!enforceVersion,roomCodeRefresh:true,spectatorsSupported:true,maxFrameBytes:65536,maxMessageBytes:65536,maxHostPayloadBytes:49152})));
  // A match must be joined from an installed copy of Jest. The relay only
  // carries WebSocket messages; it never hosts a playable guest application.
  if(uri.pathname==='/'||uri.pathname==='/join'){
