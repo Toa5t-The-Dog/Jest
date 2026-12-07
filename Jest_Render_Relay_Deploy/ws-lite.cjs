@@ -84,7 +84,7 @@ function acceptWebSocket(req, socket, head, onMessage, onClose) {
    if (control && (!fin || (b & 0x7f) > 125)) return fail('REL-F105');
    let size = b & 127, offset = 2;
    if (size === 126) {if (pending.length < 4) break; size = pending.readUInt16BE(2); offset = 4;}
-   if (size === 127) {
+   else if (size === 127) {
     if (pending.length < 10) break;
     const bigSize = pending.readBigUInt64BE(2);
     if (bigSize >> 63n) return fail('REL-F105');
